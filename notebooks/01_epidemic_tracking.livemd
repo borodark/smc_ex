@@ -8,6 +8,33 @@ Mix.install([
 ])
 ```
 
+## Why This Matters
+
+On day 14 of an outbreak, the health department has case counts. Just
+integers — 3 cases Monday, 7 Tuesday, 12 Wednesday. Behind those numbers
+are three quantities that determine everything: how fast the disease
+spreads (β), how long until symptoms appear (σ), how quickly people
+recover (γ). If β is 0.4, you have weeks. If β is 0.6, you have days.
+
+The department needs these numbers *now*, not after the outbreak is over.
+And the numbers change — interventions reduce β, a new variant increases
+it. A model fit on last week's data is wrong this week.
+
+**The question isn't "what are the parameters?" It's "what are the
+parameters *right now*, given everything we've seen so far, and how
+confident should we be?"**
+
+A batch MCMC sampler can't answer this. It needs all the data at once,
+runs for minutes, and gives you a posterior that's stale by the time it
+finishes. You need something that updates in real time, one observation
+at a time, and tracks parameter drift as the epidemic evolves.
+
+And there's a deeper problem: the SEIR model has discrete state
+transitions. Binomial draws. Integers. No gradient. NUTS can't
+differentiate through a coin flip. You need inference that works
+without gradients, on streaming data, for a model with discrete
+latent states. That's O-SMC².
+
 ## The Situation
 
 An epidemic is underway. Ten thousand people. Five initially exposed.
