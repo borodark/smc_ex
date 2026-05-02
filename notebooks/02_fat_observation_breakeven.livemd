@@ -384,15 +384,146 @@ end)
 |> Kino.Markdown.new()
 ```
 
-## TODO — remaining cells
+## The crossover plot
 
-- **Step 5**: the crossover plot — VegaLite, three lines, log-log
-  axes, vertical guide at measured `n*`.
-- **Step 6**: interpretation prose — what the plot shows, the
-  sentence form of the verdict.
-- **Step 7**: caveats — what the plot does *not* show (depends
-  on `N`, on GPU model, on whether the observation kernel
-  dominates the per-step cost).
+Per-call cost vs `n`, log-log axes, one line per variant. The
+break-even rule says Fast wins when GPU work per call ≥ ~5 ms;
+the IR walker wins when it's < 0.5 ms. We expect to see the
+`:fast_kernel` line cross the `:nx_primitives` line somewhere
+in `[1024, 16384]`.
+
+```elixir
+alias VegaLite, as: Vl
+
+rows =
+  for {{n, variant}, %{per_call_us: us}} <- sweep_results do
+    %{"n" => n, "variant" => Atom.to_string(variant), "per_call_us" => us}
+  end
+
+# Find the crossover: smallest n where fast_kernel <= nx_primitives.
+crossover_n =
+  if vulkan_available? do
+    pairs =
+      for n <- sweep_config.ns,
+          fast = sweep_results[{n, :fast_kernel}],
+          prim = sweep_results[{n, :nx_primitives}],
+          fast.per_call_us <= prim.per_call_us,
+          do: n
+
+    case pairs do
+      [] -> nil
+      [n | _] -> n
+    end
+  end
+
+base =
+  Vl.new(width: 700, height: 400, title: "Per-call observation_logp cost vs n")
+  |> Vl.data_from_values(rows)
+  |> Vl.mark(:line, point: true, stroke_width: 2)
+  |> Vl.encode_field(:x, "n",
+    type: :quantitative,
+    scale: [type: :log, base: 2],
+    axis: [title: "n (observation dimension)"]
+  )
+  |> Vl.encode_field(:y, "per_call_us",
+    type: :quantitative,
+    scale: [type: :log],
+    axis: [title: "µs per observation_logp call (lower is better)"]
+  )
+  |> Vl.encode_field(:color, "variant", type: :nominal, legend: [title: "Variant"])
+
+plot =
+  if crossover_n do
+    rule =
+      Vl.new()
+      |> Vl.data_from_values([%{"n" => crossover_n}])
+      |> Vl.mark(:rule,
+        stroke: "red",
+        stroke_dash: [4, 4],
+        opacity: 0.6
+      )
+      |> Vl.encode_field(:x, "n", type: :quantitative)
+
+    Vl.layers(Vl.new(width: 700, height: 400), [base, rule])
+  else
+    base
+  end
+
+plot
+```
+
+## What the plot shows
+
+```elixir
+verdict =
+  cond do
+    not vulkan_available? ->
+      "Vulkan not available; only the `:elixir_scalar` baseline " <>
+        "is plotted. To produce the comparison this notebook is for, " <>
+        "build `nx_vulkan` in the workspace and re-run."
+
+    crossover_n != nil ->
+      device =
+        if function_exported?(Nx.Vulkan.Native, :device_name, 0),
+          do: Nx.Vulkan.Native.device_name(),
+          else: "(unknown)"
+
+      "On `#{device}` at N=#{sweep_config.n_particles} particles, " <>
+        "T=#{sweep_config.time_steps} steps: " <>
+        "**`Nx.Vulkan.Fast.normal_logpdf` overtakes the Vulkan IR walker " <>
+        "at n ≈ #{crossover_n}**. Below that dimension, primitive dispatch " <>
+        "wins because per-call GPU work is too small to amortize the " <>
+        "~700 µs `Expr.optional` indirection cost. Above it, the fused " <>
+        "single-shader kernel wins."
+
+    true ->
+      "Across the swept dimensions [" <>
+        Enum.join(sweep_config.ns, ", ") <>
+        "], `:fast_kernel` did not overtake `:nx_primitives`. Either " <>
+        "the predicted crossover is above n=#{Enum.max(sweep_config.ns)} " <>
+        "(extend the sweep) or the IR walker is fusing more aggressively " <>
+        "than expected on this GPU."
+  end
+
+Kino.Markdown.new(verdict)
+```
+
+## What this notebook does NOT show
+
+The verdict above is one box's measurement of one model. Several
+things are deliberately held constant and would shift the
+crossover if changed:
+
+- **`N` (particles)**: at higher particle counts, the per-call
+  cost stays the same but the *number* of calls scales linearly.
+  This doesn't move the crossover but does scale the absolute
+  wall-clock benefit at the winning side.
+
+- **GPU model**: the ~700 µs `Expr.optional` indirection cost is
+  a constant of the Nx + Rustler stack, not the GPU. The GPU
+  work per call scales with both `n` and the GPU's compute
+  throughput. A faster GPU pushes the crossover *higher*
+  (less work per call); a slower GPU pushes it lower.
+
+- **Length of fused chain**: `normal_logpdf` is a 3-input fused
+  shader with one reduction. A longer fused chain (e.g., a
+  multivariate Gaussian log-density) amortizes the indirection
+  cost across more ops and would crossover at a smaller `n`.
+
+- **Other paths' overhead**: SMC-Ex's particle propagation,
+  resample, weight normalisation are all on the host. At
+  enormous `n` they would themselves become the bottleneck and
+  the per-call comparison would tell us less about the kernel
+  choice and more about the bookkeeping.
+
+What this notebook *does* show — and the reason it exists — is
+that the rule from `RESEARCH_FAST_KERNELS.md` is empirically real:
+named-kernel dispatch is workload-conditional, and the workload
+condition is *per-call GPU work*. For SMC particle filters with
+high-dimensional observations, Fast kernels are exactly the right
+tool. For SMC particle filters with scalar observations (the
+typical epidemic / finance / state-space case), they are the
+wrong tool. The observation dimension is the dial.
 
 ## Cross-references
 
