@@ -20,11 +20,11 @@ break-even rule: Emily-style named-kernel dispatch via
 substantially exceeds the ~700 µs of indirection overhead.
 Concretely:
 
-| GPU work per Fast call | Verdict |
-|------------------------|---------|
-| ≥ 5 ms | named kernels win unambiguously |
-| 0.5 – 5 ms | depends on call count and other paths |
-| < 0.5 ms | named kernels lose to primitive dispatch |
+| GPU work per Fast call | Verdict                                  |
+| ---------------------- | ---------------------------------------- |
+| ≥ 5 ms               | named kernels win unambiguously          |
+| 0.5 – 5 ms           | depends on call count and other paths    |
+| < 0.5 ms               | named kernels lose to primitive dispatch |
 
 For MCMC at typical Bayesian dimensions (`d ≤ 50`), the rule
 predicted Fast loses by 9× — a prediction that the eXMC leapfrog
@@ -181,14 +181,23 @@ defmodule ObsLogp do
   # win at large n where the GPU work per call (≥ ~5 ms) amortizes
   # the ~700 µs Expr.optional indirection cost.
   #
-  # Falls back to defn primitives if Vulkan isn't loaded — in
-  # which case it's just a slower version of variant 2 and not
-  # interesting to time.
+  # Must run inside Nx.Vulkan.jit/1: the Fast module emits
+  # Nx.Defn.Expr.optional nodes, which only resolve inside a defn
+  # tracing context. Calling Fast.normal_logpdf directly on
+  # regular tensors raises FunctionClauseError on
+  # Nx.Defn.Expr.parameter/2 — the same lesson Emily teaches in
+  # its own usage examples (lib/emily/fast.ex).
   def fast_kernel(x, y, sigma) when is_float(sigma) do
-    sigma_t = Nx.broadcast(Nx.tensor(sigma, type: :f32), Nx.shape(x))
-    Nx.Vulkan.Fast.normal_logpdf(y, x, sigma_t)
-    |> Nx.sum()
-    |> Nx.to_number()
+    sigma_scalar = Nx.tensor(sigma, type: :f32)
+
+    fun = fn x, y, sigma_scalar ->
+      sigma_t = Nx.broadcast(sigma_scalar, Nx.shape(x))
+
+      Nx.Vulkan.Fast.normal_logpdf(y, x, sigma_t)
+      |> Nx.sum()
+    end
+
+    Nx.Vulkan.jit(fun).(x, y, sigma_scalar) |> Nx.to_number()
   end
 end
 ```
@@ -275,7 +284,7 @@ care about; the absolute filter wall-clock is a derived quantity.
 Re-running the plot cell does NOT re-time — results are cached
 in the `sweep_results` map.
 
-```elixir
+````elixir
 # Pin Vulkan as the default backend so :nx_primitives and
 # :fast_kernel actually run on the GPU. The :elixir variant
 # converts to flat list anyway so it doesn't care.
@@ -382,7 +391,7 @@ end)
 |> Enum.join("\n")
 |> then(&("```\n" <> &1 <> "\n```"))
 |> Kino.Markdown.new()
-```
+````
 
 ## The crossover plot
 
@@ -494,23 +503,23 @@ The verdict above is one box's measurement of one model. Several
 things are deliberately held constant and would shift the
 crossover if changed:
 
-- **`N` (particles)**: at higher particle counts, the per-call
+* **`N` (particles)**: at higher particle counts, the per-call
   cost stays the same but the *number* of calls scales linearly.
   This doesn't move the crossover but does scale the absolute
   wall-clock benefit at the winning side.
 
-- **GPU model**: the ~700 µs `Expr.optional` indirection cost is
+* **GPU model**: the ~700 µs `Expr.optional` indirection cost is
   a constant of the Nx + Rustler stack, not the GPU. The GPU
   work per call scales with both `n` and the GPU's compute
   throughput. A faster GPU pushes the crossover *higher*
   (less work per call); a slower GPU pushes it lower.
 
-- **Length of fused chain**: `normal_logpdf` is a 3-input fused
+* **Length of fused chain**: `normal_logpdf` is a 3-input fused
   shader with one reduction. A longer fused chain (e.g., a
   multivariate Gaussian log-density) amortizes the indirection
   cost across more ops and would crossover at a smaller `n`.
 
-- **Other paths' overhead**: SMC-Ex's particle propagation,
+* **Other paths' overhead**: SMC-Ex's particle propagation,
   resample, weight normalisation are all on the host. At
   enormous `n` they would themselves become the bottleneck and
   the per-call comparison would tell us less about the kernel
@@ -527,11 +536,11 @@ wrong tool. The observation dimension is the dial.
 
 ## Cross-references
 
-- `~/projects/learn_erl/nx_vulkan/RESEARCH_FAST_KERNELS.md` — the
+* `~/projects/learn_erl/nx_vulkan/RESEARCH_FAST_KERNELS.md` — the
   research note this notebook empirically tests
-- `~/projects/learn_erl/nx_vulkan/lib/nx_vulkan/fast.ex` — the
+* `~/projects/learn_erl/nx_vulkan/lib/nx_vulkan/fast.ex` — the
   named-kernel module under test
-- `~/projects/learn_erl/smc_ex/lib/smc/particle_filter.ex` — the
+* `~/projects/learn_erl/smc_ex/lib/smc/particle_filter.ex` — the
   SMC bootstrap particle filter that drives the comparison
-- `~/projects/learn_erl/pymc/www.dataalienist.com/blog-walkable-path.html`
+* `~/projects/learn_erl/pymc/www.dataalienist.com/blog-walkable-path.html`
   — the strategic context for why nx_vulkan exists
