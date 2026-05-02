@@ -1,0 +1,157 @@
+# Where Fast Kernels Start to Win
+
+```elixir
+Mix.install([
+  {:smc_ex, path: Path.expand("../", __DIR__)},
+  {:nx, "~> 0.10"},
+  {:nx_vulkan,
+   path: Path.expand("../../nx_vulkan", __DIR__),
+   optional: true},
+  {:kino, "~> 0.14"},
+  {:kino_vega_lite, "~> 0.1"}
+])
+```
+
+## Why this notebook exists
+
+The research note `nx_vulkan/RESEARCH_FAST_KERNELS.md` claims a
+break-even rule: Emily-style named-kernel dispatch via
+`Nx.Defn.Expr.optional/3` wins **only** when GPU work per call
+substantially exceeds the ~700 µs of indirection overhead.
+Concretely:
+
+| GPU work per Fast call | Verdict |
+|------------------------|---------|
+| ≥ 5 ms | named kernels win unambiguously |
+| 0.5 – 5 ms | depends on call count and other paths |
+| < 0.5 ms | named kernels lose to primitive dispatch |
+
+For MCMC at typical Bayesian dimensions (`d ≤ 50`), the rule
+predicted Fast loses by 9× — a prediction that the eXMC leapfrog
+microbenchmark confirmed.
+
+For SMC particle filters with **fat observation models** —
+high-dimensional `y_t` (≥ ~1000 elements) where
+`observation_logp` does meaningful per-call GPU work — the rule
+predicts Fast should *win*. This notebook is the empirical test
+of that prediction. We sweep observation dimension `n` from 64 to
+65536 and watch the crossover.
+
+## Vulkan detection
+
+```elixir
+vulkan_available? =
+  Code.ensure_loaded?(Nx.Vulkan) and
+    function_exported?(Nx.Vulkan, :init, 0)
+
+if vulkan_available? do
+  Nx.Vulkan.init()
+  device = Nx.Vulkan.Native.device_name()
+  has_f64 = Nx.Vulkan.Native.has_f64()
+  Kino.Markdown.new("""
+  **Vulkan**: ✅ available
+  - Device: `#{device}`
+  - f64 supported: `#{has_f64}`
+  """)
+else
+  Kino.Markdown.new("""
+  **Vulkan**: ❌ not available
+
+  This notebook requires `nx_vulkan` to compare Fast vs IR-walker
+  vs primitive paths. Without it, only the `:elixir` baseline is
+  comparable. To enable: ensure `nx_vulkan` is buildable in the
+  workspace (Linux/FreeBSD with Vulkan loader; macOS via MoltenVK).
+  """)
+end
+```
+
+## The model — discretised stochastic heat equation
+
+State and observation both vectors in ℝⁿ. Transition is 1D
+diffusion plus small Gaussian noise. Observation is the state
+plus noise: `y_t = x_t + ε`, `ε ∼ N(0, σ²I)`. The observation
+log-density is exactly `sum(normal_logpdf(y, x, σ))` — the kernel
+`Nx.Vulkan.Fast.normal_logpdf` was built for.
+
+Why this model: it's the simplest non-trivial state-space model
+where the observation log-density scales with `n`, lets us tune
+`n` to find the crossover, and stays inside SMC-Ex's existing
+`%{init, transition, observation_logp}` callback API without any
+library changes.
+
+```elixir
+defmodule Heat do
+  @moduledoc false
+
+  @diffusion 0.1
+  @transition_noise_sigma 0.05
+  @obs_sigma 0.5
+
+  def make_model(n, observation_logp) do
+    %{
+      init: fn rng ->
+        # Initial state: zero everywhere
+        {Nx.broadcast(0.0, {n}), rng}
+      end,
+      transition: fn x, _t, rng ->
+        # 1D diffusion: x_i' = x_i + a*(x_{i+1} - 2*x_i + x_{i-1}) + noise
+        n = Nx.size(x)
+        left = Nx.concatenate([Nx.slice(x, [1], [n - 1]), Nx.slice(x, [n - 1], [1])])
+        right = Nx.concatenate([Nx.slice(x, [0], [1]), Nx.slice(x, [0], [n - 1])])
+        laplacian = Nx.add(Nx.subtract(left, x), Nx.subtract(right, x))
+        diffused = Nx.add(x, Nx.multiply(@diffusion, laplacian))
+
+        # Add Gaussian transition noise — sample from :rand for speed
+        {noise, rng} = sample_normal_vector(n, @transition_noise_sigma, rng)
+        {Nx.add(diffused, noise), rng}
+      end,
+      observation_logp: observation_logp,
+      obs_sigma: @obs_sigma,
+      n: n
+    }
+  end
+
+  def sample_normal_vector(n, sigma, rng) do
+    {values, rng} =
+      Enum.map_reduce(1..n, rng, fn _, rng ->
+        {z, rng} = :rand.normal_s(rng)
+        {z * sigma, rng}
+      end)
+
+    {Nx.tensor(values, type: :f32), rng}
+  end
+
+  def obs_sigma, do: @obs_sigma
+end
+```
+
+## TODO — remaining cells
+
+The following cells will be filled in by subsequent steps of the
+implementation plan (see plan #4 in the workspace conversation):
+
+- **Step 2**: three `observation_logp` variants — `:elixir`,
+  `:nx_primitives`, `:fast_kernel` — written side-by-side with
+  matching public signatures.
+- **Step 3**: correctness check — assert all three return the
+  same log-density to `1e-6` for one synthetic `(x, y)` pair.
+- **Step 4**: the sweep cell — nested `for n × variant × trial`,
+  results into a map cached for re-runs of the plot cell.
+- **Step 5**: the crossover plot — VegaLite, three lines, log-log
+  axes, vertical guide at measured `n*`.
+- **Step 6**: interpretation prose — what the plot shows, the
+  sentence form of the verdict.
+- **Step 7**: caveats — what the plot does *not* show (depends
+  on `N`, on GPU model, on whether the observation kernel
+  dominates the per-step cost).
+
+## Cross-references
+
+- `~/projects/learn_erl/nx_vulkan/RESEARCH_FAST_KERNELS.md` — the
+  research note this notebook empirically tests
+- `~/projects/learn_erl/nx_vulkan/lib/nx_vulkan/fast.ex` — the
+  named-kernel module under test
+- `~/projects/learn_erl/smc_ex/lib/smc/particle_filter.ex` — the
+  SMC bootstrap particle filter that drives the comparison
+- `~/projects/learn_erl/pymc/www.dataalienist.com/blog-walkable-path.html`
+  — the strategic context for why nx_vulkan exists
