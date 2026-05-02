@@ -125,16 +125,143 @@ defmodule Heat do
 end
 ```
 
+## Three observation-logp variants
+
+All three have the same signature: `(state_tensor, y_tensor,
+sigma_float) → float`. SMC-Ex's particle filter calls this once
+per particle per time step; the function must return a plain
+Elixir number (not a tensor) because it feeds into the weight
+update which is scalar arithmetic.
+
+The three variants differ only in *how* they compute
+`Σ_i log N(y_i | x_i, σ)`:
+
+```elixir
+defmodule ObsLogp do
+  @moduledoc false
+
+  @log_2pi_half 0.5 * :math.log(2 * :math.pi())
+
+  # ---- Variant 1: pure Elixir scalar loop ----
+  #
+  # Zero Nx involvement on the hot path. Tensors are converted to
+  # flat lists once per call. Predicted to win at small n where
+  # the GPU dispatch overhead dominates over per-element work.
+  def elixir_scalar(x, y, sigma) when is_float(sigma) do
+    xs = Nx.to_flat_list(x)
+    ys = Nx.to_flat_list(y)
+    log_sigma = :math.log(sigma)
+    inv_two_sigma_sq = 1.0 / (2.0 * sigma * sigma)
+
+    Enum.zip_reduce(xs, ys, 0.0, fn xi, yi, acc ->
+      d = yi - xi
+      acc - d * d * inv_two_sigma_sq - log_sigma - @log_2pi_half
+    end)
+  end
+
+  # ---- Variant 2: Nx primitives ----
+  #
+  # Composed elementwise ops on whichever backend is the default.
+  # Under Nx.Vulkan.Backend, the IR walker fuses the chain into
+  # one or two dispatches. Predicted to win at mid-range n.
+  def nx_primitives(x, y, sigma) when is_float(sigma) do
+    sigma_t = Nx.tensor(sigma, type: :f32)
+    diff = Nx.subtract(y, x)
+    z = Nx.divide(diff, sigma_t)
+    sq = Nx.multiply(z, z)
+    n = Nx.size(x)
+
+    sum_sq = sq |> Nx.sum() |> Nx.to_number()
+    -0.5 * sum_sq - n * (:math.log(sigma) + @log_2pi_half)
+  end
+
+  # ---- Variant 3: Nx.Vulkan.Fast.normal_logpdf ----
+  #
+  # Single fused dispatch via Nx.Defn.Expr.optional. Predicted to
+  # win at large n where the GPU work per call (≥ ~5 ms) amortizes
+  # the ~700 µs Expr.optional indirection cost.
+  #
+  # Falls back to defn primitives if Vulkan isn't loaded — in
+  # which case it's just a slower version of variant 2 and not
+  # interesting to time.
+  def fast_kernel(x, y, sigma) when is_float(sigma) do
+    sigma_t = Nx.broadcast(Nx.tensor(sigma, type: :f32), Nx.shape(x))
+    Nx.Vulkan.Fast.normal_logpdf(y, x, sigma_t)
+    |> Nx.sum()
+    |> Nx.to_number()
+  end
+end
+```
+
+## Correctness assertion
+
+Before timing anything, prove the three implementations agree to
+within float epsilon on one synthetic `(x, y)` pair. If they
+disagree, every later number is meaningless.
+
+```elixir
+test_n = 256
+test_x = Nx.iota({test_n}, type: :f32) |> Nx.divide(test_n)
+test_y = Nx.add(test_x, 0.1)
+test_sigma = Heat.obs_sigma()
+
+elixir_logp = ObsLogp.elixir_scalar(test_x, test_y, test_sigma)
+nx_logp = ObsLogp.nx_primitives(test_x, test_y, test_sigma)
+
+results = [{"elixir_scalar", elixir_logp}, {"nx_primitives", nx_logp}]
+
+results =
+  if vulkan_available? do
+    fast_logp = ObsLogp.fast_kernel(test_x, test_y, test_sigma)
+    results ++ [{"fast_kernel", fast_logp}]
+  else
+    results
+  end
+
+# Tolerance: 1e-3 (relative). f32 reduction over 256 elements
+# accumulates more error than 1e-6 — the goal here is "the same
+# computation," not "bit-identical."
+ref = elixir_logp
+tol_abs = 1.0e-3 * abs(ref)
+
+mismatches =
+  for {name, value} <- results,
+      diff = abs(value - ref),
+      diff > tol_abs do
+    {name, value, diff}
+  end
+
+if mismatches == [] do
+  Kino.Markdown.new("""
+  **Correctness**: ✅ all #{length(results)} variants agree on
+  `log p(y | x, σ=#{test_sigma}, n=#{test_n})` to within
+  `#{Float.round(tol_abs, 6)}` of `#{Float.round(ref, 4)}`.
+
+  #{Enum.map_join(results, "\n", fn {name, v} ->
+    "- `#{name}` = `#{Float.round(v, 4)}` (diff `#{Float.round(abs(v - ref), 6)}`)"
+  end)}
+  """)
+else
+  Kino.Markdown.new("""
+  **Correctness**: ❌ disagreement detected.
+
+  Reference (`elixir_scalar`) = `#{Float.round(ref, 4)}`,
+  tolerance = `#{Float.round(tol_abs, 6)}`.
+
+  Mismatches:
+  #{Enum.map_join(mismatches, "\n", fn {name, v, diff} ->
+    "- `#{name}` = `#{Float.round(v, 4)}` (diff `#{Float.round(diff, 6)}`)"
+  end)}
+
+  STOP — do not run timing cells until variants agree.
+  """)
+end
+```
+
 ## TODO — remaining cells
 
-The following cells will be filled in by subsequent steps of the
-implementation plan (see plan #4 in the workspace conversation):
+The following cells will be filled in by subsequent steps:
 
-- **Step 2**: three `observation_logp` variants — `:elixir`,
-  `:nx_primitives`, `:fast_kernel` — written side-by-side with
-  matching public signatures.
-- **Step 3**: correctness check — assert all three return the
-  same log-density to `1e-6` for one synthetic `(x, y)` pair.
 - **Step 4**: the sweep cell — nested `for n × variant × trial`,
   results into a map cached for re-runs of the plot cell.
 - **Step 5**: the crossover plot — VegaLite, three lines, log-log
