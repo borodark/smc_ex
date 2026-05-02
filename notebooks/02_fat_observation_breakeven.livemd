@@ -258,12 +258,134 @@ else
 end
 ```
 
+## The sweep
+
+For each `(n, variant)` cell: build the heat model with that
+variant's `observation_logp`, generate `T` observations once,
+run a small particle filter (`N` particles, `T` time steps),
+time the full `SMC.filter/3` call. Discard the first trial as
+warmup (lets EXLA/Vulkan JIT cache and the buffer pool warm),
+keep the median of the next three.
+
+Reported as **microseconds per `observation_logp` call** =
+`filter_wall_time_µs / (N × T)`. That's the per-call cost we
+care about; the absolute filter wall-clock is a derived quantity.
+
+**This cell takes a few minutes to run** at the largest `n`.
+Re-running the plot cell does NOT re-time — results are cached
+in the `sweep_results` map.
+
+```elixir
+# Pin Vulkan as the default backend so :nx_primitives and
+# :fast_kernel actually run on the GPU. The :elixir variant
+# converts to flat list anyway so it doesn't care.
+if vulkan_available? do
+  Nx.default_backend(Nx.Vulkan.Backend)
+end
+
+sweep_config = %{
+  ns: [64, 256, 1024, 4096, 16384],
+  variants:
+    if(vulkan_available?,
+      do: [:elixir_scalar, :nx_primitives, :fast_kernel],
+      else: [:elixir_scalar]
+    ),
+  n_particles: 50,
+  time_steps: 20,
+  timed_trials: 3,
+  seed: 42
+}
+
+obs_logp_for = fn variant, sigma ->
+  case variant do
+    :elixir_scalar -> &ObsLogp.elixir_scalar(&1, &2, sigma)
+    :nx_primitives -> &ObsLogp.nx_primitives(&1, &2, sigma)
+    :fast_kernel -> &ObsLogp.fast_kernel(&1, &2, sigma)
+  end
+end
+
+# Generate one set of observations per n. All variants race
+# against the same data — comparing per-call cost, not posterior.
+generate_obs = fn n, t_max, sigma, seed ->
+  rng = :rand.seed_s(:exsss, {seed, seed + 1, seed + 2})
+
+  {_state, obs_acc, _rng} =
+    Enum.reduce(1..t_max, {Nx.broadcast(0.0, {n}), [], rng}, fn _t,
+                                                                {state, acc, rng} ->
+      {noise, rng} = Heat.sample_normal_vector(n, 0.05, rng)
+      new_state = Nx.add(state, noise)
+      {obs_noise, rng} = Heat.sample_normal_vector(n, sigma, rng)
+      y = Nx.add(new_state, obs_noise)
+      {new_state, [y | acc], rng}
+    end)
+
+  Enum.reverse(obs_acc)
+end
+
+run_one_filter = fn variant, n, obs ->
+  sigma = Heat.obs_sigma()
+  obs_logp = obs_logp_for.(variant, sigma)
+  model = Heat.make_model(n, obs_logp)
+
+  {time_us, _result} =
+    :timer.tc(fn ->
+      SMC.filter(model, obs,
+        n_particles: sweep_config.n_particles,
+        seed: sweep_config.seed + 1000
+      )
+    end)
+
+  time_us
+end
+
+call_count = sweep_config.n_particles * sweep_config.time_steps
+
+sweep_results =
+  for n <- sweep_config.ns,
+      variant <- sweep_config.variants,
+      reduce: %{} do
+    acc ->
+      obs = generate_obs.(n, sweep_config.time_steps, Heat.obs_sigma(),
+                          sweep_config.seed)
+
+      # Warmup (untimed)
+      _ = run_one_filter.(variant, n, obs)
+
+      # Timed trials
+      times_us =
+        for _trial <- 1..sweep_config.timed_trials,
+            do: run_one_filter.(variant, n, obs)
+
+      median_us = times_us |> Enum.sort() |> Enum.at(div(length(times_us), 2))
+      per_call_us = median_us / call_count
+
+      IO.puts(
+        "n=#{n} #{variant}: filter median=#{Float.round(median_us / 1000, 1)} ms, " <>
+          "per-call=#{Float.round(per_call_us, 1)} µs"
+      )
+
+      Map.put(acc, {n, variant}, %{
+        times_us: times_us,
+        median_us: median_us,
+        per_call_us: per_call_us
+      })
+  end
+
+# Tidy summary table
+sweep_results
+|> Enum.sort_by(fn {{n, v}, _} ->
+  {n, Enum.find_index(sweep_config.variants, &(&1 == v))}
+end)
+|> Enum.map(fn {{n, v}, %{per_call_us: us}} ->
+  "n=#{String.pad_leading(Integer.to_string(n), 5)}  #{String.pad_trailing(Atom.to_string(v), 14)}  #{String.pad_leading(Float.to_string(Float.round(us, 1)), 8)} µs/call"
+end)
+|> Enum.join("\n")
+|> then(&("```\n" <> &1 <> "\n```"))
+|> Kino.Markdown.new()
+```
+
 ## TODO — remaining cells
 
-The following cells will be filled in by subsequent steps:
-
-- **Step 4**: the sweep cell — nested `for n × variant × trial`,
-  results into a map cached for re-runs of the plot cell.
 - **Step 5**: the crossover plot — VegaLite, three lines, log-log
   axes, vertical guide at measured `n*`.
 - **Step 6**: interpretation prose — what the plot shows, the
